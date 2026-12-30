@@ -1,26 +1,3 @@
-# ==============================================================================
-# STUDENT TODO (Milestones 2 & 3): Blue-Green Production CD Workflow
-# ==============================================================================
-# Design the 4-job Blue-Green promotion pipeline:
-#   1. deploy-staging       (environment: staging — deploys & verifies on Staging VPS)
-#   2. deploy-prod-inactive (needs: deploy-staging, environment: production-preview OR production)
-#      - Downloads release-manifest.json & docker-compose.slot.yml via `gh release download`
-#      - Runs detect-slots.sh on Production VPS -> outputs: active_slot, target_slot
-#      - Runs deploy-inactive-slot.sh ONLY on target_slot
-#   3. verify-prod-inactive (needs: deploy-prod-inactive)
-#      - Runs Playwright E2E against Production VPS passing X-Preview-Token & X-Target-Slot
-#      - Writes Markdown summary to $GITHUB_STEP_SUMMARY with `if: always()`
-#      - Uploads failure screenshots/traces with `if: failure()`
-#   4. cutover-prod         (needs: [deploy-prod-inactive, verify-prod-inactive], environment: production)
-#      - Protected by GitHub Environment Required Reviewers!
-#      - Runs switch-traffic.sh <target_slot> <version> cutover
-#      - Never stops the old slot immediately (retains Warm Standby for 1-second switchback)
-#
-# IMPORTANT:
-#   - Add `concurrency: { group: "cd-bluegreen-prod", cancel-in-progress: false }`
-#   - Use least-privilege `permissions: contents: read`
-#   - Trigger on `release: types: [published]` AND `workflow_dispatch` (with `release_tag` input)
-# ==============================================================================
 name: CD — Blue-Green Deployment to Dual VPS
 
 on:
@@ -29,20 +6,236 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Existing GitHub Release tag to promote (e.g. v1.0.0)'
+        description: 'Existing GitHub Release tag to promote (e.g. v2.0.0)'
         required: true
         type: string
 
 permissions:
   contents: read
 
-# TODO: Add concurrency group with cancel-in-progress: false
+concurrency:
+  group: cd-bluegreen-prod
+  cancel-in-progress: false
 
 jobs:
-  todo-placeholder:
-    runs-on: ubuntu-latest
+  deploy-staging:
+    name: Deploy & Verify Staging VPS
+    runs-on: ubuntu-24.04
+    environment: staging
+    outputs:
+      version: ${{ steps.release.outputs.tag }}
     steps:
-      - name: Starter reminder
+      - name: Resolve release tag
+        id: release
         run: |
-          echo "Complete cd-bluegreen.yml during Milestones 2 and 3 of Lesson 06."
-          exit 1
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            TAG="${{ inputs.release_tag }}"
+          else
+            TAG="${{ github.event.release.tag_name }}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Download release manifest and compose file
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release download "${{ steps.release.outputs.tag }}" \
+            --repo "${{ github.repository }}" \
+            --pattern "release-manifest.json" \
+            --pattern "docker-compose.slot.yml" \
+            --dir /tmp/release --clobber
+          cat /tmp/release/release-manifest.json
+
+      - name: Configure SSH for Staging VPS
+        env:
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/id_staging
+          chmod 600 ~/.ssh/id_staging
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+
+      - name: Deploy isolated L06 stack on Staging VPS and verify
+        env:
+          VPS_HOST: ${{ vars.VPS_HOST }}
+          VPS_USER: ${{ vars.VPS_USER }}
+          APP_VERSION: ${{ steps.release.outputs.tag }}
+        run: |
+          API_IMAGE_REF="$(jq -r '.apiImage' /tmp/release/release-manifest.json)"
+          WEB_IMAGE_REF="$(jq -r '.webImage' /tmp/release/release-manifest.json)"
+
+          ssh -i ~/.ssh/id_staging -o BatchMode=yes "${VPS_USER}@${VPS_HOST}" \
+            "mkdir -p /opt/ticketflow/releases/${APP_VERSION}-l06 /opt/ticketflow/config-l06-staging && chmod 0755 /opt/ticketflow/config-l06-staging"
+
+          scp -i ~/.ssh/id_staging -o BatchMode=yes \
+            /tmp/release/docker-compose.slot.yml /tmp/release/release-manifest.json \
+            "${VPS_USER}@${VPS_HOST}:/opt/ticketflow/releases/${APP_VERSION}-l06/"
+
+          ssh -i ~/.ssh/id_staging -o BatchMode=yes "${VPS_USER}@${VPS_HOST}" bash -s <<EOF
+            set -euo pipefail
+            cat <<'JSON' > /opt/ticketflow/config-l06-staging/config.json
+          {
+            "environmentLabel": "STAGING",
+            "slotBadge": "staging",
+            "bannerText": "TicketFlow — Staging Verification (${APP_VERSION})"
+          }
+          JSON
+            chmod 0644 /opt/ticketflow/config-l06-staging/config.json
+
+            COMPOSE_PROJECT_NAME=ticketflow-l06-staging \
+            APP_ENV=Staging \
+            SLOT_NAME=staging \
+            APP_VERSION="${APP_VERSION}" \
+            API_IMAGE_REF="${API_IMAGE_REF}" \
+            WEB_IMAGE_REF="${WEB_IMAGE_REF}" \
+            API_PORT=5005 \
+            WEB_PORT=5105 \
+            CONFIG_DIR=/opt/ticketflow/config-l06-staging \
+            docker compose -f "/opt/ticketflow/releases/${APP_VERSION}-l06/docker-compose.slot.yml" up -d --pull always --remove-orphans
+
+            for i in \$(seq 1 20); do
+              STATUS=\$(curl -fsS --max-time 5 http://127.0.0.1:5005/health/ready 2>/dev/null | jq -r '.status // empty' || true)
+              if [[ "\$STATUS" == "Healthy" ]]; then
+                echo "Staging L06 healthy on attempt \$i/20"
+                break
+              fi
+              if [[ "\$i" -eq 20 ]]; then
+                echo "ERROR: Staging L06 failed readiness check" >&2
+                exit 1
+              fi
+              sleep 2
+            done
+
+            curl -fsS --max-time 5 http://127.0.0.1:5005/api/version
+            echo ""
+          EOF
+
+  deploy-prod-inactive:
+    name: Deploy to Production Inactive Slot
+    needs: deploy-staging
+    runs-on: ubuntu-24.04
+    environment: production-preview
+    outputs:
+      active_slot: ${{ steps.slots.outputs.active_slot }}
+      target_slot: ${{ steps.slots.outputs.target_slot }}
+      target_api_port: ${{ steps.slots.outputs.target_api_port }}
+      target_web_port: ${{ steps.slots.outputs.target_web_port }}
+      version: ${{ needs.deploy-staging.outputs.version }}
+    steps:
+      - name: Checkout deployment scripts
+        uses: actions/checkout@v4
+
+      - name: Download release manifest and compose file
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release download "${{ needs.deploy-staging.outputs.version }}" \
+            --repo "${{ github.repository }}" \
+            --pattern "release-manifest.json" \
+            --pattern "docker-compose.slot.yml" \
+            --dir /tmp/release --clobber
+          cat /tmp/release/release-manifest.json
+
+      - name: Configure SSH for Production VPS
+        env:
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/id_prod
+          chmod 600 ~/.ssh/id_prod
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+
+      - name: Upload release assets and slot scripts to Production VPS
+        env:
+          VPS_HOST: ${{ vars.VPS_HOST }}
+          VPS_USER: ${{ vars.VPS_USER }}
+          APP_VERSION: ${{ needs.deploy-staging.outputs.version }}
+        run: |
+          ssh -i ~/.ssh/id_prod -o BatchMode=yes "${VPS_USER}@${VPS_HOST}" \
+            "mkdir -p /opt/ticketflow/releases/${APP_VERSION} /opt/ticketflow/scripts"
+
+          scp -i ~/.ssh/id_prod -o BatchMode=yes \
+            /tmp/release/release-manifest.json /tmp/release/docker-compose.slot.yml \
+            "${VPS_USER}@${VPS_HOST}:/opt/ticketflow/releases/${APP_VERSION}/"
+
+          scp -i ~/.ssh/id_prod -o BatchMode=yes \
+            deploy/scripts/detect-slots.sh deploy/scripts/deploy-inactive-slot.sh deploy/scripts/switch-traffic.sh \
+            "${VPS_USER}@${VPS_HOST}:/opt/ticketflow/scripts/"
+
+          ssh -i ~/.ssh/id_prod -o BatchMode=yes "${VPS_USER}@${VPS_HOST}" \
+            "sed -i 's/\r\$//' /opt/ticketflow/scripts/*.sh && chmod +x /opt/ticketflow/scripts/*.sh"
+
+      - name: Detect active and inactive slots deterministically
+        id: slots
+        env:
+          VPS_HOST: ${{ vars.VPS_HOST }}
+          VPS_USER: ${{ vars.VPS_USER }}
+        run: |
+          SLOT_OUTPUT="$(ssh -i ~/.ssh/id_prod -o BatchMode=yes "${VPS_USER}@${VPS_HOST}" "/opt/ticketflow/scripts/detect-slots.sh")"
+          echo "$SLOT_OUTPUT"
+          echo "$SLOT_OUTPUT" >> "$GITHUB_OUTPUT"
+
+      - name: Deploy release ONLY to inactive slot
+        env:
+          VPS_HOST: ${{ vars.VPS_HOST }}
+          VPS_USER: ${{ vars.VPS_USER }}
+          APP_VERSION: ${{ needs.deploy-staging.outputs.version }}
+          TARGET_SLOT: ${{ steps.slots.outputs.target_slot }}
+          TARGET_API_PORT: ${{ steps.slots.outputs.target_api_port }}
+          TARGET_WEB_PORT: ${{ steps.slots.outputs.target_web_port }}
+        run: |
+          API_IMAGE_REF="$(jq -r '.apiImage' /tmp/release/release-manifest.json)"
+          WEB_IMAGE_REF="$(jq -r '.webImage' /tmp/release/release-manifest.json)"
+
+          ssh -i ~/.ssh/id_prod -o BatchMode=yes "${VPS_USER}@${VPS_HOST}" \
+            "TARGET_SLOT='${TARGET_SLOT}' TARGET_API_PORT='${TARGET_API_PORT}' TARGET_WEB_PORT='${TARGET_WEB_PORT}' APP_VERSION='${APP_VERSION}' API_IMAGE_REF='${API_IMAGE_REF}' WEB_IMAGE_REF='${WEB_IMAGE_REF}' COMPOSE_FILE='/opt/ticketflow/releases/${APP_VERSION}/docker-compose.slot.yml' /opt/ticketflow/scripts/deploy-inactive-slot.sh"
+
+  verify-prod-inactive:
+    name: Playwright E2E Verify (Inactive Slot Preview)
+    needs: deploy-prod-inactive
+    runs-on: ubuntu-24.04
+    environment: production-preview
+    steps:
+      - name: Checkout E2E tests
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install Playwright & Chromium
+        working-directory: tests/TicketFlow.E2E
+        run: |
+          npm install
+          npx playwright install --with-deps chromium
+
+      - name: Run Playwright smoke tests against inactive slot via preview headers
+        working-directory: tests/TicketFlow.E2E
+        env:
+          BASE_URL: ${{ vars.APP_PUBLIC_URL }}
+          PREVIEW_TOKEN: ${{ secrets.PREVIEW_TOKEN }}
+          TARGET_SLOT: ${{ needs.deploy-prod-inactive.outputs.target_slot }}
+          EXPECTED_SLOT: ${{ needs.deploy-prod-inactive.outputs.target_slot }}
+          EXPECTED_VERSION: ${{ needs.deploy-prod-inactive.outputs.version }}
+        run: npm test
+
+      - name: Publish Playwright verification summary
+        if: always()
+        working-directory: tests/TicketFlow.E2E
+        env:
+          TARGET_SLOT: ${{ needs.deploy-prod-inactive.outputs.target_slot }}
+          EXPECTED_VERSION: ${{ needs.deploy-prod-inactive.outputs.version }}
+        run: npm run summary >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Playwright failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-preview-failure-${{ needs.deploy-prod-inactive.outputs.target_slot }}-${{ needs.deploy-prod-inactive.outputs.version }}
+          path: tests/TicketFlow.E2E/test-results/
+          retention-days: 7
