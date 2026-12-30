@@ -1,15 +1,3 @@
-# ==============================================================================
-# STUDENT TODO (Milestone 3): 1-Second Instant Switchback Workflow
-# ==============================================================================
-# Requirements:
-#   - Triggered via `workflow_dispatch` with an optional `reason` input (for Audit Log)
-#   - Bound to `environment: production` (or dedicated rollback environment)
-#   - Uses same concurrency group as cd-bluegreen.yml (`cancel-in-progress: false`)
-#   - Detects current ACTIVE_SLOT and standby TARGET_SLOT via detect-slots.sh
-#   - Calls switch-traffic.sh <TARGET_SLOT> "rollback" switchback
-#     (which MUST verify the Standby Slot is Healthy before switching Nginx!)
-#   - Prints a clear Rollback Audit Report into $GITHUB_STEP_SUMMARY
-# ==============================================================================
 name: Rollback — Blue-Green Instant Switchback
 
 on:
@@ -23,11 +11,87 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: cd-bluegreen-prod
+  cancel-in-progress: false
+
 jobs:
-  todo-rollback:
-    runs-on: ubuntu-latest
+  switchback:
+    name: 1-Second Switchback to Warm Standby
+    runs-on: ubuntu-24.04
+    environment:
+      name: production
+      url: ${{ vars.APP_PUBLIC_URL }}
     steps:
-      - name: Starter reminder
+      - name: Checkout slot scripts
+        uses: actions/checkout@v4
+
+      - name: Configure SSH for Production VPS
+        env:
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
         run: |
-          echo "Complete rollback-switchback.yml during Milestone 3 of Lesson 06."
-          exit 1
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/id_prod
+          chmod 600 ~/.ssh/id_prod
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+
+      - name: Upload scripts and detect active/standby slots
+        id: slots
+        env:
+          VPS_HOST: ${{ vars.VPS_HOST }}
+          VPS_USER: ${{ vars.VPS_USER }}
+        run: |
+          ssh -i ~/.ssh/id_prod -o BatchMode=yes "${VPS_USER}@${VPS_HOST}" \
+            "mkdir -p /opt/ticketflow/scripts"
+
+          scp -i ~/.ssh/id_prod -o BatchMode=yes \
+            deploy/scripts/detect-slots.sh deploy/scripts/switch-traffic.sh \
+            "${VPS_USER}@${VPS_HOST}:/opt/ticketflow/scripts/"
+
+          ssh -i ~/.ssh/id_prod -o BatchMode=yes "${VPS_USER}@${VPS_HOST}" \
+            "sed -i 's/\r\$//' /opt/ticketflow/scripts/*.sh && chmod +x /opt/ticketflow/scripts/*.sh"
+
+          SLOT_OUTPUT="$(ssh -i ~/.ssh/id_prod -o BatchMode=yes "${VPS_USER}@${VPS_HOST}" "/opt/ticketflow/scripts/detect-slots.sh")"
+          echo "$SLOT_OUTPUT"
+          echo "$SLOT_OUTPUT" >> "$GITHUB_OUTPUT"
+
+      - name: Execute guarded switchback to Warm Standby slot
+        id: rollback
+        env:
+          VPS_HOST: ${{ vars.VPS_HOST }}
+          VPS_USER: ${{ vars.VPS_USER }}
+          TARGET_SLOT: ${{ steps.slots.outputs.target_slot }}
+        run: |
+          START_MS="$(date +%s%3N)"
+          ssh -i ~/.ssh/id_prod -o BatchMode=yes "${VPS_USER}@${VPS_HOST}" \
+            "/opt/ticketflow/scripts/switch-traffic.sh '${TARGET_SLOT}' 'rollback' switchback"
+          END_MS="$(date +%s%3N)"
+          ELAPSED_MS=$((END_MS - START_MS))
+          echo "elapsed_ms=${ELAPSED_MS}" >> "$GITHUB_OUTPUT"
+          echo "switched_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
+      - name: Publish Rollback Audit Report
+        if: always()
+        env:
+          ACTIVE_SLOT: ${{ steps.slots.outputs.active_slot }}
+          TARGET_SLOT: ${{ steps.slots.outputs.target_slot }}
+          REASON: ${{ inputs.reason }}
+          ELAPSED_MS: ${{ steps.rollback.outputs.elapsed_ms }}
+          SWITCHED_UTC: ${{ steps.rollback.outputs.switched_utc }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          {
+            echo "### Blue-Green Instant Switchback Audit Report"
+            echo ""
+            echo "| Field | Value |"
+            echo "|---|---|"
+            echo "| Status | **${JOB_STATUS}** |"
+            echo "| Transition | \`${ACTIVE_SLOT}\` → \`${TARGET_SLOT}\` (Warm Standby) |"
+            echo "| Reason | ${REASON} |"
+            echo "| Triggered By | \`${{ github.actor }}\` |"
+            echo "| Switchback Duration (MTTR) | \`${ELAPSED_MS:-n/a} ms\` |"
+            echo "| Timestamp (UTC) | \`${SWITCHED_UTC:-n/a}\` |"
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"

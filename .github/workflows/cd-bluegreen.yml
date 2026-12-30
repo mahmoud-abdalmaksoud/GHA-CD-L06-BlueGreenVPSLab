@@ -239,3 +239,66 @@ jobs:
           name: playwright-preview-failure-${{ needs.deploy-prod-inactive.outputs.target_slot }}-${{ needs.deploy-prod-inactive.outputs.version }}
           path: tests/TicketFlow.E2E/test-results/
           retention-days: 7
+
+  cutover-prod:
+    name: Atomic Production Cutover (Approval Gate)
+    needs: [deploy-prod-inactive, verify-prod-inactive]
+    runs-on: ubuntu-24.04
+    environment:
+      name: production
+      url: ${{ vars.APP_PUBLIC_URL }}
+    steps:
+      - name: Checkout switch-traffic script
+        uses: actions/checkout@v4
+
+      - name: Configure SSH for Production VPS
+        env:
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/id_prod
+          chmod 600 ~/.ssh/id_prod
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+
+      - name: Upload switch-traffic.sh and perform atomic cutover
+        id: cutover
+        env:
+          VPS_HOST: ${{ vars.VPS_HOST }}
+          VPS_USER: ${{ vars.VPS_USER }}
+          ACTIVE_SLOT: ${{ needs.deploy-prod-inactive.outputs.active_slot }}
+          TARGET_SLOT: ${{ needs.deploy-prod-inactive.outputs.target_slot }}
+          RELEASE_TAG: ${{ needs.deploy-prod-inactive.outputs.version }}
+        run: |
+          scp -i ~/.ssh/id_prod -o BatchMode=yes \
+            deploy/scripts/switch-traffic.sh \
+            "${VPS_USER}@${VPS_HOST}:/opt/ticketflow/scripts/"
+
+          ssh -i ~/.ssh/id_prod -o BatchMode=yes "${VPS_USER}@${VPS_HOST}" \
+            "sed -i 's/\r\$//' /opt/ticketflow/scripts/switch-traffic.sh && chmod +x /opt/ticketflow/scripts/switch-traffic.sh && /opt/ticketflow/scripts/switch-traffic.sh '${TARGET_SLOT}' '${RELEASE_TAG}' cutover"
+
+          echo "switched_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
+      - name: Publish cutover summary
+        if: always()
+        env:
+          ACTIVE_SLOT: ${{ needs.deploy-prod-inactive.outputs.active_slot }}
+          TARGET_SLOT: ${{ needs.deploy-prod-inactive.outputs.target_slot }}
+          RELEASE_TAG: ${{ needs.deploy-prod-inactive.outputs.version }}
+          SWITCHED_UTC: ${{ steps.cutover.outputs.switched_utc }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          {
+            echo "### Production Blue-Green Cutover Summary"
+            echo ""
+            echo "| Field | Value |"
+            echo "|---|---|"
+            echo "| Status | **${JOB_STATUS}** |"
+            echo "| Release | \`${RELEASE_TAG}\` |"
+            echo "| Transition | \`${ACTIVE_SLOT}\` → \`${TARGET_SLOT}\` |"
+            echo "| Old Slot (\`${ACTIVE_SLOT}\`) | Retained as **Warm Standby** |"
+            echo "| Approved / Executed By | \`${{ github.actor }}\` |"
+            echo "| Timestamp (UTC) | \`${SWITCHED_UTC:-n/a}\` |"
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
