@@ -1,0 +1,25 @@
+# Parameterized slot compose file — NEVER use hardcoded container_name here!
+# Run with: COMPOSE_PROJECT_NAME=ticketflow-blue (or ticketflow-green / ticketflow-staging)
+services:
+  api:
+    image: ${API_IMAGE_REF:?API_IMAGE_REF with immutable @sha256 digest is required}
+    restart: unless-stopped
+    environment:
+      APP_ENV: ${APP_ENV:-Production}
+      SLOT_NAME: ${SLOT_NAME:?SLOT_NAME is required (blue|green|staging)}
+      APP_VERSION: ${APP_VERSION:?APP_VERSION is required}
+      SIMULATE_UNHEALTHY: ${SIMULATE_UNHEALTHY:-false}
+      SIMULATE_STARTUP_DELAY_SECONDS: ${SIMULATE_STARTUP_DELAY_SECONDS:-0}
+    ports:
+      - "127.0.0.1:${API_PORT:?API_PORT is required}:8080"
+    stop_grace_period: 30s
+
+  web:
+    image: ${WEB_IMAGE_REF:?WEB_IMAGE_REF with immutable @sha256 digest is required}
+    restart: unless-stopped
+    volumes:
+      # Mount parent directory (NOT single file!) to avoid Docker bind-mount inode trap
+      - ${CONFIG_DIR:?CONFIG_DIR is required}:/usr/share/nginx/html/assets:ro
+    ports:
+      - "127.0.0.1:${WEB_PORT:?WEB_PORT is required}:80"
+    stop_grace_period: 15s

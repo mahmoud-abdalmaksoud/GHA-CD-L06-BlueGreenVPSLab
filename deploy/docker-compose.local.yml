@@ -1,0 +1,33 @@
+# Local developer baseline: runs API + Angular + Nginx proxy on http://localhost:8080
+services:
+  api:
+    build:
+      context: ..
+      dockerfile: src/TicketFlow.Api/Dockerfile
+    environment:
+      APP_ENV: Local
+      SLOT_NAME: blue
+      APP_VERSION: v1.0.0-local
+    ports:
+      - "127.0.0.1:5001:8080"
+    stop_grace_period: 30s
+
+  web:
+    build:
+      context: ..
+      dockerfile: src/ticketflow-web/Dockerfile
+    volumes:
+      - ./config/local:/usr/share/nginx/html/assets:ro
+    ports:
+      - "127.0.0.1:5101:80"
+    stop_grace_period: 15s
+
+  proxy:
+    image: nginx:1.27-alpine
+    depends_on:
+      - api
+      - web
+    volumes:
+      - ./nginx/local-proxy.conf:/etc/nginx/conf.d/default.conf:ro
+    ports:
+      - "8080:80"

@@ -1,0 +1,48 @@
+# ==============================================================================
+# STUDENT TODO (Milestones 2 & 3): Blue-Green Production CD Workflow
+# ==============================================================================
+# Design the 4-job Blue-Green promotion pipeline:
+#   1. deploy-staging       (environment: staging — deploys & verifies on Staging VPS)
+#   2. deploy-prod-inactive (needs: deploy-staging, environment: production-preview OR production)
+#      - Downloads release-manifest.json & docker-compose.slot.yml via `gh release download`
+#      - Runs detect-slots.sh on Production VPS -> outputs: active_slot, target_slot
+#      - Runs deploy-inactive-slot.sh ONLY on target_slot
+#   3. verify-prod-inactive (needs: deploy-prod-inactive)
+#      - Runs Playwright E2E against Production VPS passing X-Preview-Token & X-Target-Slot
+#      - Writes Markdown summary to $GITHUB_STEP_SUMMARY with `if: always()`
+#      - Uploads failure screenshots/traces with `if: failure()`
+#   4. cutover-prod         (needs: [deploy-prod-inactive, verify-prod-inactive], environment: production)
+#      - Protected by GitHub Environment Required Reviewers!
+#      - Runs switch-traffic.sh <target_slot> <version> cutover
+#      - Never stops the old slot immediately (retains Warm Standby for 1-second switchback)
+#
+# IMPORTANT:
+#   - Add `concurrency: { group: "cd-bluegreen-prod", cancel-in-progress: false }`
+#   - Use least-privilege `permissions: contents: read`
+#   - Trigger on `release: types: [published]` AND `workflow_dispatch` (with `release_tag` input)
+# ==============================================================================
+name: CD — Blue-Green Deployment to Dual VPS
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Existing GitHub Release tag to promote (e.g. v1.0.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+# TODO: Add concurrency group with cancel-in-progress: false
+
+jobs:
+  todo-placeholder:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Starter reminder
+        run: |
+          echo "Complete cd-bluegreen.yml during Milestones 2 and 3 of Lesson 06."
+          exit 1

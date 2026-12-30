@@ -1,0 +1,33 @@
+# ==============================================================================
+# STUDENT TODO (Milestone 3): 1-Second Instant Switchback Workflow
+# ==============================================================================
+# Requirements:
+#   - Triggered via `workflow_dispatch` with an optional `reason` input (for Audit Log)
+#   - Bound to `environment: production` (or dedicated rollback environment)
+#   - Uses same concurrency group as cd-bluegreen.yml (`cancel-in-progress: false`)
+#   - Detects current ACTIVE_SLOT and standby TARGET_SLOT via detect-slots.sh
+#   - Calls switch-traffic.sh <TARGET_SLOT> "rollback" switchback
+#     (which MUST verify the Standby Slot is Healthy before switching Nginx!)
+#   - Prints a clear Rollback Audit Report into $GITHUB_STEP_SUMMARY
+# ==============================================================================
+name: Rollback — Blue-Green Instant Switchback
+
+on:
+  workflow_dispatch:
+    inputs:
+      reason:
+        description: 'Incident / rollback reason for audit log'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  todo-rollback:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Starter reminder
+        run: |
+          echo "Complete rollback-switchback.yml during Milestone 3 of Lesson 06."
+          exit 1

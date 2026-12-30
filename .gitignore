@@ -1,0 +1,25 @@
+# .NET
+bin/
+obj/
+*.user
+*.suo
+.vs/
+
+# Node / Angular / Playwright
+node_modules/
+dist/
+.angular/
+playwright-report/
+test-results/
+
+# Environment & Secrets (NEVER commit real credentials!)
+.env
+.env.local
+*.pem
+*.key
+*_ed25519
+*.bak
+
+# OS / Editors
+.DS_Store
+Thumbs.db
