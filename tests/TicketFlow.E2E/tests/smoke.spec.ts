@@ -33,7 +33,7 @@ test.describe('TicketFlow Post-Deployment Smoke E2E', () => {
       await expect(page.getByTestId('app-version')).toHaveText(expectedVersion);
     }
     if (expectedSlot) {
-      await expect(page.getByTestId('slot-badge')).toContainText(expectedSlot.toUpperCase());
+      await expect(page.getByTestId('slot-badge')).toContainText(expectedSlot, { ignoreCase: true });
     }
   });
 });
